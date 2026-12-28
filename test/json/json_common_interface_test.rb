@@ -179,6 +179,19 @@ class JSONCommonInterfaceTest < Test::Unit::TestCase
     assert_raise(TypeError) { JSON.load({}, nil, allow_blank: true) }
   end
 
+  def test_load_with_replaced_parser
+    original = JSON.parser
+    stub = Class.new do
+      def self.parse(source, options)
+        [source, options]
+      end
+    end
+    JSON.parser = stub
+    assert_equal ["[1]", { allow_nan: true }], JSON.load("[1]")
+  ensure
+    JSON.parser = original
+  end
+
   def test_unsafe_load
     string_able_klass = Class.new do
       def initialize(str)
@@ -279,6 +292,16 @@ class JSONCommonInterfaceTest < Test::Unit::TestCase
     assert_equal too_deep, dump(obj, max_nesting: 101, strict: false)
     assert_raise(JSON::NestingError) { dump(obj, StringIO.new, strict: false) }
     assert_raise(JSON::NestingError) { dump(obj, strict: false) }
+  end
+
+  def test_dump_passes_a_mutable_state_to_to_json
+    configuring = Object.new
+    def configuring.to_json(state, *)
+      state.indent = "  "
+      "1"
+    end
+    assert_equal "[1]", JSON.dump([configuring])
+    assert_equal "[[2]]", JSON.dump([[2]])
   end
 
   def test_dump_in_io

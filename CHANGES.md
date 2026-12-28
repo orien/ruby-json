@@ -2,6 +2,7 @@
 
 ### Unreleased
 
+* `JSON.load` and `JSON.dump` called without options reuse a frozen parser configuration and generator state instead of building one per call. On a small document, they are about 20% faster, and with YJIT about 23% faster.
 * The C extension's `JSON.generate` and friends return documents larger than 32 KiB, usually without copying them into a new String. In the bundled benchmarks, generating them is up to 14% faster on macOS, up to 9% faster on Linux x86_64 and up to 3% faster on Linux arm64. The returned String can keep up to a third more capacity than its length.
 * Fix a buffer overflow in `JSON.generate` when the generated document size overflows `size_t`.
 * Fix `JSON::ParserError` messages containing invalid UTF-8 when the source does. The quoted source text now has U+FFFD in place of each invalid byte sequence.

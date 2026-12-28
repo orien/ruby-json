@@ -76,6 +76,10 @@ module JSON
       @parser = parser
       remove_const :Parser if const_defined?(:Parser, false)
       const_set :Parser, parser
+      # JSON.load without options parses with this frozen config rather than building one per call. A parser
+      # without its own Config class leaves it nil, and JSON.load then goes through JSON.parse.
+      load_config = parser::Config.new(allow_nan: true).freeze if parser.const_defined?(:Config, false)
+      replace_private_constant :LOAD_CONFIG, load_config
     end
 
     # Set the module _generator_ to be used by JSON.
@@ -98,6 +102,8 @@ module JSON
       end
       self.state = generator::State
       const_set :State, state
+      # JSON.dump without options generates with this frozen State rather than building one per call.
+      replace_private_constant :DUMP_STATE, state.new(allow_nan: true).freeze
     ensure
       $VERBOSE = old
     end
@@ -109,6 +115,12 @@ module JSON
     attr_accessor :state
 
     private
+
+    def replace_private_constant(name, value)
+      remove_const name if const_defined?(name, false)
+      const_set name, value
+      private_constant name
+    end
 
     # Called from the extension when a hash has both string and symbol keys
     def on_mixed_keys_hash(hash)
@@ -727,6 +739,8 @@ module JSON
 
     if proc
       parse(source, allow_nan: true, on_load: proc.to_proc, **options)
+    elsif options.empty? && LOAD_CONFIG
+      LOAD_CONFIG.parse(source)
     else
       parse(source, allow_nan: true, **options)
     end
@@ -776,6 +790,8 @@ module JSON
         anIO, _deprecated_limit = nil, anIO
       end
     end
+
+    return DUMP_STATE.generate(obj, anIO) if kwargs.nil? && _deprecated_limit.nil?
 
     opts = {
       allow_nan: !(kwargs && kwargs[:rfc8785]),
