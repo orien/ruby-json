@@ -1,0 +1,80 @@
+name: key-cache benchmarks
+
+on:
+  push:
+    branches: [key-cache-benchmarks]
+  workflow_dispatch:
+
+env:
+  BASE_SHA: b54f36b578574aa84437b95d7ecc6d06c8ab55c6
+  ROUNDS: 5
+
+jobs:
+  benchmark:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - name: Install benchmark-ips
+        run: gem install benchmark-ips --no-document
+      - name: Build master and the branch
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
+          for tree in "$RUNNER_TEMP/base" "$GITHUB_WORKSPACE"; do
+            for ext in parser generator; do
+              mkdir -p "$tree/build/$ext"
+              (cd "$tree/build/$ext" && ruby "$tree/ext/json/ext/$ext/extconf.rb" > extconf.log && make > make.log)
+              cp "$tree/build/$ext/$ext.so" "$tree/lib/json/ext/"
+            done
+          done
+      - name: Describe the machine and builds
+        run: |
+          ruby -v
+          lscpu | grep -E "Model name|^CPU\(s\)|Architecture"
+          cc --version | head -1
+          for tree in "$RUNNER_TEMP/base" "$GITHUB_WORKSPACE"; do
+            ruby -I "$tree/lib" -robjspace -e 'require "json"; JSON.parse(%q({"a":1})); puts "#{ARGV[0]}: #{JSON::Parser}, tables: #{ObjectSpace.count_tdata_objects.keys.grep(/ractor_name_cache/).inspect}"' "$tree"
+          done
+      - name: Run the benchmarks
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          bench=.github/key-cache-benchmarks/bench.rb
+          for round in $(seq 1 "$ROUNDS"); do
+            if [ $((round % 2)) -eq 1 ]; then order="base head"; else order="head base"; fi
+            for build in $order; do
+              if [ "$build" = base ]; then tree="$RUNNER_TEMP/base"; else tree="$GITHUB_WORKSPACE"; fi
+              echo "Round $round: $build"
+              taskset -c 1 ruby "$bench" "$tree" "$RUNNER_TEMP/results/$build-$round.json"
+              taskset -c 1 ruby .github/key-cache-benchmarks/gc.rb "$tree" "$RUNNER_TEMP/results/gc-$build-$round.json"
+            done
+          done
+      - name: Compare
+        run: |
+          {
+            echo "## ${{ matrix.os }}"
+            echo
+            echo '```'
+            ruby -v
+            lscpu | grep "Model name"
+            echo '```'
+            echo
+            ruby .github/key-cache-benchmarks/compare.rb "$RUNNER_TEMP/results" base head
+            echo
+            echo "### GC cost of new names"
+            echo
+            ruby .github/key-cache-benchmarks/gc_compare.rb "$RUNNER_TEMP/results" base head
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ matrix.os }}
+          path: ${{ runner.temp }}/results

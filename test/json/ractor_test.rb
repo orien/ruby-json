@@ -139,9 +139,10 @@ class JSONInRactorTest < Test::Unit::TestCase
     pid = fork do
       Warning[:experimental] = false
       # Parses on a thread that then ends, so that no stale reference to a name stays on a stack the GC scans.
-      Thread.new { JSON.parse("{" + Array.new(100) { |i| %("main_name_#{i}": 1) }.join(",") + "}"); nil }.join
+      # Each name is in two objects in a row, so that the table keeps it.
+      Thread.new { JSON.parse("[" + Array.new(100) { |i| %({"main_name_#{i}": 1},{"main_name_#{i}": 1}) }.join(",") + "]"); nil }.join
       ractor = Ractor.new do
-        JSON.parse("{" + Array.new(5000) { |i| %("other_name_#{i}": 1) }.join(",") + "}")
+        JSON.parse("[" + Array.new(5000) { |i| %({"other_name_#{i}": 1},{"other_name_#{i}": 1}) }.join(",") + "]")
         nil
       end
       ractor.value
@@ -157,8 +158,8 @@ class JSONInRactorTest < Test::Unit::TestCase
   def test_resumable_parser_continued_in_another_ractor
     omit "no object name table kept across parses" unless ractor_name_cache_expected?
 
-    # The name parsed in this Ractor, late_name, appears in no string literal here and keys holds copies, so only a
-    # name table can keep the interned name alive.
+    # No string literal here equals "late_name", and keys holds copies, so after the parser finishes in the forked
+    # process's main Ractor, only that Ractor's name table can keep the interned "late_name" alive.
     pid = fork do
       Warning[:experimental] = false
       ractor = Ractor.new do
@@ -173,7 +174,7 @@ class JSONInRactorTest < Test::Unit::TestCase
       keys = nil
       # Parses on a thread that then ends, so that no stale reference to a name stays on a stack the GC scans.
       Thread.new do
-        parser << '_name": 2}, {"late_name": 3}]'
+        parser << '_name": 2}, {"late_name": 3}, {"late_name": 4}]'
         parser.parse
         keys = parser.value.map { |object| object.keys.first.dup }
         parser.clear
@@ -181,7 +182,7 @@ class JSONInRactorTest < Test::Unit::TestCase
       end.join
       3.times { GC.start }
       live = ObjectSpace.each_object(String).to_a.count { |string| string.frozen? && string.b.match?(/\Alate_name\z/) }
-      ok = keys[0, 2] == ["resumed_name", "resumed_name"] && keys[2].match?(/\Alate_name\z/) && live == 1
+      ok = keys[0, 2] == ["resumed_name", "resumed_name"] && keys[2, 2].all?(/\Alate_name\z/) && live == 1
       puts "Keys: #{keys.inspect}; live late_name: #{live} (the name isn't kept by this Ractor's table)" unless ok
       exit(ok)
     end

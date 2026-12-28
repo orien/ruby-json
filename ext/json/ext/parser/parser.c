@@ -987,11 +987,14 @@ static inline bool json_string_cacheable_p(const char *string, size_t length)
 
 #ifdef JSON_RACTOR_NAME_CACHE
 // Interned String object names, kept across parses so that a repeated name is found here rather than in Ruby's
-// fstring table. One table per Ractor, in Ractor-local storage; each table relies on the GVL to be used by one
-// thread at a time. A table keeps up to JSON_RACTOR_NAME_CACHE_CAPA names alive, even when nothing else references
-// them, until newer names replace them, so they show up in heap dumps.
-// Set-associative: the name's hash selects a set of JSON_RACTOR_NAME_CACHE_WAYS slots, and a miss replaces the
-// set's oldest entry, whether or not it was recently used. Each slot also keeps its name's hash, so that most
+// fstring table. One table per Ractor, in Ractor-local storage; a table has no lock, so only the GVL keeps two
+// threads from using it at once.
+// A name is kept on its second miss: its first miss records only its hash. A name seen once, such as an ID used as
+// a key, is then neither kept alive nor put in place of a kept name.
+// A table keeps up to JSON_RACTOR_NAME_CACHE_CAPA names alive, even when nothing else references them, until newer
+// names replace them, so they show up in heap dumps.
+// Set-associative: the name's hash selects a set of JSON_RACTOR_NAME_CACHE_WAYS slots, and a kept name replaces
+// the set's oldest entry, whether or not it was recently used. Each slot also keeps its name's hash, so that most
 // mismatches are rejected without reading the cached String.
 #define JSON_RACTOR_NAME_CACHE_WAYS 4
 #define JSON_RACTOR_NAME_CACHE_SET_BITS 8
@@ -1004,7 +1007,11 @@ typedef struct ractor_name_cache_set_struct {
 
 typedef struct ractor_name_cache_struct {
     ractor_name_cache_set sets[JSON_RACTOR_NAME_CACHE_SETS];
-    uint8_t next_way[JSON_RACTOR_NAME_CACHE_SETS]; // The slot of each set that its next miss replaces.
+    // Hashes of names that missed once and aren't kept, JSON_RACTOR_NAME_CACHE_WAYS per set; 0 in an empty slot.
+    uint64_t missed_once[JSON_RACTOR_NAME_CACHE_SETS][JSON_RACTOR_NAME_CACHE_WAYS];
+    uint8_t next_way[JSON_RACTOR_NAME_CACHE_SETS]; // The slot of each set that its next kept name replaces.
+    // The slot of each set's missed_once that its next first miss replaces.
+    uint8_t next_missed_once[JSON_RACTOR_NAME_CACHE_SETS];
     VALUE owner; // The object holding this table, for write barriers.
 } ractor_name_cache;
 
@@ -1107,8 +1114,25 @@ static inline uint64_t ractor_name_cache_hash(const char *str, size_t length)
     return hash | 1;
 }
 
+// Records a miss of the name whose hash is given, and returns whether the name had missed before: true when its set
+// records an earlier miss, which this one clears; false otherwise, when the hash replaces the set's oldest record.
+static inline bool ractor_name_cache_missed_before(ractor_name_cache *cache, uint32_t set_index, uint64_t hash)
+{
+    uint64_t *missed_once = cache->missed_once[set_index];
+    for (int slot = 0; slot < JSON_RACTOR_NAME_CACHE_WAYS; slot++) {
+        if (missed_once[slot] == hash) {
+            missed_once[slot] = 0;
+            return true;
+        }
+    }
+    int slot = cache->next_missed_once[set_index];
+    cache->next_missed_once[set_index] = (slot + 1) % JSON_RACTOR_NAME_CACHE_WAYS;
+    missed_once[slot] = hash;
+    return false;
+}
+
 // Returns the interned String for a name: from the calling Ractor's table when the name's set holds it, otherwise
-// from Ruby's fstring table, storing it in the set in place of the set's oldest entry.
+// from Ruby's fstring table, keeping it in the set, in place of the set's oldest entry, on the name's second miss.
 static inline VALUE ractor_name_cache_fetch(JSON_ParserState *state, const char *str, size_t length)
 {
     if (RB_UNLIKELY(!state->ractor_name_cache)) {
@@ -1130,6 +1154,9 @@ static inline VALUE ractor_name_cache_fetch(JSON_ParserState *state, const char 
     }
 
     VALUE entry = build_interned_string(str, length);
+    if (!ractor_name_cache_missed_before(cache, set_index, hash)) {
+        return entry;
+    }
     int way = cache->next_way[set_index];
     cache->next_way[set_index] = (way + 1) % JSON_RACTOR_NAME_CACHE_WAYS;
     RB_OBJ_WRITE(cache->owner, &set->entries[way], entry);

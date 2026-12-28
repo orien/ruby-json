@@ -1250,10 +1250,12 @@ class JSONParserTest < Test::Unit::TestCase
   def test_object_names_kept_across_parses
     omit "no object name table kept across parses" unless ractor_name_cache_expected?
 
-    # A hit returns the same String as a miss would, so whether parses find names in the table shows only in
-    # benchmark/parser.rb; this test checks that the table keeps them.
+    parse_names("once_name_", 200, sightings: 1)
+    assert_equal 0, live_names(/\Aonce_name_\d+\z/), "names seen once are kept"
     parse_names("kept_name_", 200)
-    assert_equal 200, live_names(/\Akept_name_\d+\z/), "names parsed earlier aren't kept"
+    assert_equal 200, live_names(/\Akept_name_\d+\z/), "names seen twice aren't kept"
+    parse_names("flood_once_name_", 5000, sightings: 1)
+    assert_equal 200, live_names(/\Akept_name_\d+\z/), "names seen once replace kept names"
     parse_names("flood_name_", 5000)
     assert_equal 1024, live_names(/\Aflood_name_\d+\z/), "the table doesn't keep exactly 1024 names"
     assert_equal 0, live_names(/\Akept_name_\d+\z/), "names aren't replaced"
@@ -1264,15 +1266,17 @@ class JSONParserTest < Test::Unit::TestCase
 
     names = Array.new(200) { |i| "compacted_name_#{i}" }
     json = JSON.generate(names.to_h { |name| [name, 1] })
-    parse(json)
+    2.times { parse(json) }
     compact_heap
     keys = parse(json).keys
     assert(keys.zip(names).all? { |key, name| key.equal?(-name) }, "keys aren't the interned names after compaction")
 
-    # Names not parsed before, so that the parse adds them to the table after the heap is compacted mid-parse.
+    # Names parsed once before, so that the parse adds them to the table after the heap is compacted mid-parse.
     late_names = Array.new(200) { |i| "late_compacted_name_#{i}" }
+    late_json = JSON.generate(late_names.to_h { |name| [name, 1] })
+    parse(late_json)
     compacted = false
-    keys = parse(JSON.generate(late_names.to_h { |name| [name, 1] }), on_load: ->(value) {
+    keys = parse(late_json, on_load: ->(value) {
       unless compacted
         compacted = true
         compact_heap
@@ -1280,7 +1284,7 @@ class JSONParserTest < Test::Unit::TestCase
       value
     }).keys
     assert(keys.zip(late_names).all? { |key, name| key.equal?(-name) }, "keys aren't the interned names after compaction during a parse")
-    keys = parse(JSON.generate(late_names.to_h { |name| [name, 1] })).keys
+    keys = parse(late_json).keys
     assert(keys.zip(late_names).all? { |key, name| key.equal?(-name) }, "keys aren't the interned names after compaction during an earlier parse")
   end
 
@@ -1292,11 +1296,12 @@ class JSONParserTest < Test::Unit::TestCase
     # A separate process, so that GC.verify_internal_consistency checks a heap without other tests' objects.
     assert_separately([], <<~'RUBY')
       require "json"
-      JSON.parse(JSON.generate(Array.new(600) { |i| ["old_name_#{i}", i] }.to_h))
+      old_json = JSON.generate(Array.new(600) { |i| ["old_name_#{i}", i] }.to_h)
+      2.times { JSON.parse(old_json) }
       4.times { GC.start }
       names = Array.new(400) { |i| "young_name_#{i}" }
       json = JSON.generate(names.to_h { |name| [name, 1] })
-      JSON.parse(json)
+      2.times { JSON.parse(json) }
       GC.start(full_mark: false)
       GC.verify_internal_consistency
       keys = JSON.parse(json).keys
@@ -1341,10 +1346,10 @@ class JSONParserTest < Test::Unit::TestCase
     RUBY_ENGINE == "ruby" && Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("3.0.1")
   end
 
-  # Parses an object of count names starting with prefix, on a thread that then ends, so that no stale reference
-  # to a name stays on a stack the GC scans.
-  def parse_names(prefix, count)
-    json = "{" + Array.new(count) { |i| %("#{prefix}#{i}": 1) }.join(",") + "}"
+  # Parses count names starting with prefix, each in sightings objects in a row, on a thread that then ends, so that
+  # no stale reference to a name stays on a stack the GC scans.
+  def parse_names(prefix, count, sightings: 2)
+    json = "[" + Array.new(count) { |i| ([%({"#{prefix}#{i}": 1})] * sightings).join(",") }.join(",") + "]"
     Thread.new { JSON.parse(json); nil }.join
   end
 
