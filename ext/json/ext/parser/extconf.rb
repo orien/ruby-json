@@ -28,6 +28,11 @@ end
 
 if RUBY_ENGINE == "ruby"
   have_const("RUBY_TYPED_EMBEDDABLE", "ruby.h") # RUBY_VERSION >= 3.3
+  # Only CRuby gets the object name table kept across parses (ractor_name_cache in parser.c): there is one table
+  # per Ractor, and it relies on the GVL to be used by one thread at a time.
+  if have_func("rb_ractor_local_storage_value_lookup", "ruby/ractor.h") # RUBY_VERSION >= 3.0.1
+    $defs << "-DJSON_RACTOR_NAME_CACHE"
+  end
 end
 
 append_cflags("-std=c99")

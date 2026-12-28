@@ -2,6 +2,7 @@
 
 ### Unreleased
 
+* On CRuby 3.0.1 and later, the C extension keeps up to 1024 String object names per Ractor across `JSON.parse` calls, so a repeated name skips Ruby's interned string table. On macOS and Linux, the small hash benchmark parses 18% to 32% faster, and activitypub.json, twitter.json and citm_catalog.json 3% to 9% faster. Documents made mostly of names not seen before parse 5% to 15% slower, and arrays of objects that repeat a few names up to 5% slower on Linux. A kept name stays in memory, even when nothing else uses it, until a newer name replaces it.
 * Fix a buffer overflow in `JSON.generate` when the generated document size overflows `size_t`.
 * Fix `JSON::ParserError` messages containing invalid UTF-8 when the source does. The quoted source text now has U+FFFD in place of each invalid byte sequence.
 * Fix `JSON::Coder` passing `false` as the second block argument for Hash keys that aren't valid UTF-8 strings.
