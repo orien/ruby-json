@@ -189,8 +189,18 @@ static inline uint64_t json_name_cache_mix(uint64_t hash, uint64_t bytes)
     return (((hash << 5) | (hash >> 59)) ^ bytes) * JSON_NAME_CACHE_MULTIPLIER;
 }
 
+#ifdef __SIZEOF_INT128__
+// Multiplies two words into 128 bits and folds the halves together, so that every bit of the result depends on
+// every bit of both words.
+static inline uint64_t json_name_cache_fold(uint64_t a, uint64_t b)
+{
+    __uint128_t product = (__uint128_t)a * b;
+    return (uint64_t)product ^ (uint64_t)(product >> 64);
+}
+#endif
+
 // Hashes every byte of a name, and its length.
-static inline uint64_t json_name_cache_hash(const char *str, size_t length)
+static inline uint64_t json_name_cache_hash_long(const char *str, size_t length)
 {
     uint64_t hash = length;
     if (length >= 8) {
@@ -215,6 +225,34 @@ static inline uint64_t json_name_cache_hash(const char *str, size_t length)
         hash = json_name_cache_mix(hash, bytes);
     }
     return hash;
+}
+
+// Hashes every byte of a name, and its length. Names of up to 16 bytes take one multiplication.
+static inline uint64_t json_name_cache_hash(const char *str, size_t length)
+{
+#ifdef __SIZEOF_INT128__
+    uint64_t a, b;
+    if (length >= 8) {
+        if (length > 16) {
+            return json_name_cache_hash_long(str, length);
+        }
+        memcpy(&a, str, 8);
+        memcpy(&b, str + length - 8, 8);
+    } else if (length >= 4) {
+        uint32_t head, tail;
+        memcpy(&head, str, 4);
+        memcpy(&tail, str + length - 4, 4);
+        a = head;
+        b = tail;
+    } else {
+        // At least 1 byte: json_string_cacheable_p requires a leading letter.
+        a = (uint64_t)(unsigned char)str[0] | ((uint64_t)(unsigned char)str[length >> 1] << 8);
+        b = (unsigned char)str[length - 1];
+    }
+    return json_name_cache_fold(a ^ 0xA0761D6478BD642FULL, b ^ length ^ 0xE7037ED1A0B428DBULL);
+#else
+    return json_name_cache_hash_long(str, length);
+#endif
 }
 
 // Returns the interned String, or Symbol when symbolize is set, for a name: from the cache when the name's set
