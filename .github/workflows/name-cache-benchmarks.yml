@@ -1,4 +1,4 @@
-name: name-cache benchmarks
+name: name-cache diagnostics
 
 on:
   push:
@@ -7,8 +7,6 @@ on:
 
 env:
   BASE_SHA: b54f36b578574aa84437b95d7ecc6d06c8ab55c6
-  # The faster-hash build, compared in the same run so that both builds see the same runner.
-  FAST_SHA: 618120f
   ROUNDS: 5
 
 jobs:
@@ -29,52 +27,54 @@ jobs:
           ruby-version: "4.0"
       - name: Install benchmark-ips
         run: gem install benchmark-ips --no-document
-      - name: Build master and the branch
+      - name: Build master, the branch and the diagnostic variants
         run: |
+          # head is the branch; each file in .github/name-cache-diagnostics replaces parser.c in a copy of it.
           git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
-          git worktree add "$RUNNER_TEMP/fast" "$FAST_SHA"
-          for tree in "$RUNNER_TEMP/base" "$RUNNER_TEMP/fast" "$GITHUB_WORKSPACE"; do
+          ln -s "$GITHUB_WORKSPACE" "$RUNNER_TEMP/head"
+          builds="base head"
+          for variant in .github/name-cache-diagnostics/*.c; do
+            name=$(basename "$variant" .c)
+            git worktree add "$RUNNER_TEMP/$name" HEAD
+            cp "$variant" "$RUNNER_TEMP/$name/ext/json/ext/parser/parser.c"
+            builds="$builds $name"
+          done
+          echo "BUILDS=$builds" >> "$GITHUB_ENV"
+          for build in $builds; do
+            tree="$RUNNER_TEMP/$build"
             for ext in parser generator; do
               mkdir -p "$tree/build/$ext"
               (cd "$tree/build/$ext" && ruby "$tree/ext/json/ext/$ext/extconf.rb" > extconf.log && make > make.log)
               cp "$tree/build/$ext/$ext.so" "$tree/lib/json/ext/"
             done
           done
-      - name: Describe the machine and builds
+      - name: Describe the machine
         run: |
           ruby -v
           lscpu | grep -E "Model name|^CPU\(s\)|Architecture"
           cc --version | head -1
-          for tree in "$RUNNER_TEMP/base" "$RUNNER_TEMP/fast" "$GITHUB_WORKSPACE"; do
-            ruby -I "$tree/lib" -e 'require "json"; puts "#{ARGV[0]}: #{JSON::Parser}"' "$tree"
-          done
       - name: Run the benchmarks
         run: |
           mkdir -p "$RUNNER_TEMP/results"
-          bench=.github/name-cache-benchmarks/bench.rb
+          read -ra list <<< "$BUILDS"
+          n=${#list[@]}
           for round in $(seq 1 "$ROUNDS"); do
-            case $((round % 3)) in 1) order="base fast head";; 2) order="fast head base";; 0) order="head base fast";; esac
-            for build in $order; do
-              case $build in base) tree="$RUNNER_TEMP/base";; fast) tree="$RUNNER_TEMP/fast";; head) tree="$GITHUB_WORKSPACE";; esac
+            for ((k = 0; k < n; k++)); do
+              build=${list[$(( (k + round - 1) % n ))]}
               echo "Round $round: $build"
-              taskset -c 1 ruby "$bench" "$tree" "$RUNNER_TEMP/results/$build-$round.json"
+              taskset -c 1 ruby .github/name-cache-benchmarks/bench_diag.rb "$RUNNER_TEMP/$build" "$RUNNER_TEMP/results/$build-$round.json"
             done
           done
       - name: Compare
         run: |
           {
             echo "## ${{ matrix.os }}"
-            echo
-            echo '```'
-            ruby -v
-            lscpu | grep "Model name"
-            echo '```'
-            echo
-            echo "### Two-word slots (head)"
-            ruby .github/name-cache-benchmarks/compare.rb "$RUNNER_TEMP/results" base head
-            echo
-            echo "### Faster hash"
-            ruby .github/name-cache-benchmarks/compare.rb "$RUNNER_TEMP/results" base fast
+            for build in $BUILDS; do
+              [ "$build" = base ] && continue
+              echo
+              echo "### $build"
+              ruby .github/name-cache-benchmarks/compare.rb "$RUNNER_TEMP/results" base "$build"
+            done
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
