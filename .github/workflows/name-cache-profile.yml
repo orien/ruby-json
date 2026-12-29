@@ -57,7 +57,7 @@ jobs:
             for build in base head; do
               tree="$RUNNER_TEMP/$build"
               taskset -c 1 "$RUBY" .github/name-cache-profile/loop.rb "$tree" "$kase" 20000
-              "$PERF" stat -x, -o "$out/$kase.$build.stat" \
+              "$PERF" stat -r 3 -x, -o "$out/$kase.$build.stat" \
                 -e task-clock \
                 -- taskset -c 1 "$RUBY" .github/name-cache-profile/loop.rb "$tree" "$kase" "$ITERATIONS"
               "$PERF" record -q -e cpu-clock -F 9999 -o "$out/$kase.$build.data" \
@@ -86,10 +86,10 @@ jobs:
         if: always()
         run: |
           out="$RUNNER_TEMP/profile"
-          for kase in 3names 5names-sym; do
+          for kase in 3names 5names 5names-sym; do
             for build in base head; do
-              for sym in $(grep -F parser.so "$out/$kase.$build.report.txt" | head -3 | awk '{print $NF}'); do
-                "$PERF" annotate -q -i "$out/$kase.$build.data" --stdio "$sym" > "$out/$kase.$build.annotate.$sym.txt" 2>&1 || true
+              for sym in $(grep -F parser.so "$out/$kase.$build.report.txt" | head -2 | sed -E 's/.*\[\.\] ([A-Za-z0-9_.]+).*/\1/'); do
+                "$PERF" annotate -q -i "$out/$kase.$build.data" --stdio --percent-type=local-period "$sym" > "$out/$kase.$build.annotate.$sym.txt" 2>&1 || true
               done
             done
           done
