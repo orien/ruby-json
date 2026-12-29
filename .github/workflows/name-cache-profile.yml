@@ -56,9 +56,9 @@ jobs:
               tree="$RUNNER_TEMP/$build"
               taskset -c 1 ruby .github/name-cache-profile/loop.rb "$tree" "$kase" 20000
               "$PERF" stat -x, -o "$out/$kase.$build.stat" \
-                -e cycles:u,instructions:u,branches:u,branch-misses:u,L1-dcache-loads:u,L1-dcache-load-misses:u \
+                -e task-clock \
                 -- taskset -c 1 ruby .github/name-cache-profile/loop.rb "$tree" "$kase" "$ITERATIONS"
-              "$PERF" record -q -F 9999 -o "$out/$kase.$build.data" \
+              "$PERF" record -q -e cpu-clock -F 9999 -o "$out/$kase.$build.data" \
                 -- taskset -c 1 ruby .github/name-cache-profile/loop.rb "$tree" "$kase" "$ITERATIONS"
               "$PERF" report -q -i "$out/$kase.$build.data" --stdio --no-children --sort dso,symbol --percent-limit 0.5 \
                 > "$out/$kase.$build.report.txt"
