@@ -23,7 +23,9 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -q linux-tools-common linux-tools-azure linux-tools-generic
-          perf=$(ls /usr/lib/linux-tools/*/perf | head -1)
+          perf=$(dpkg -L linux-perf linux-tools-common 2>/dev/null | grep -E '/perf$' | while read -r f; do [ -x "$f" ] && [ ! -d "$f" ] && echo "$f"; done | head -1)
+          [ -n "$perf" ] || perf=$(command -v perf)
+          test -x "$perf"
           echo "PERF=$perf" >> "$GITHUB_ENV"
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           "$perf" --version
