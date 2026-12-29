@@ -1,4 +1,4 @@
-name: name-cache diagnostics
+name: name-cache variants
 
 on:
   push:
@@ -27,13 +27,13 @@ jobs:
           ruby-version: "4.0"
       - name: Install benchmark-ips
         run: gem install benchmark-ips --no-document
-      - name: Build master, the branch and the diagnostic variants
+      - name: Build master, the branch and the variants
         run: |
-          # head is the branch; each file in .github/name-cache-diagnostics replaces parser.c in a copy of it.
+          # head is the branch; each file in .github/name-cache-variants replaces parser.c in a copy of it.
           git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
           ln -s "$GITHUB_WORKSPACE" "$RUNNER_TEMP/head"
           builds="base head"
-          for variant in .github/name-cache-diagnostics/*.c; do
+          for variant in .github/name-cache-variants/*.c; do
             name=$(basename "$variant" .c)
             git worktree add "$RUNNER_TEMP/$name" HEAD
             cp "$variant" "$RUNNER_TEMP/$name/ext/json/ext/parser/parser.c"
@@ -62,7 +62,7 @@ jobs:
             for ((k = 0; k < n; k++)); do
               build=${list[$(( (k + round - 1) % n ))]}
               echo "Round $round: $build"
-              taskset -c 1 ruby .github/name-cache-benchmarks/bench_diag.rb "$RUNNER_TEMP/$build" "$RUNNER_TEMP/results/$build-$round.json"
+              taskset -c 1 ruby .github/name-cache-benchmarks/bench.rb "$RUNNER_TEMP/$build" "$RUNNER_TEMP/results/$build-$round.json"
             done
           done
       - name: Compare

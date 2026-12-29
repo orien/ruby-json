@@ -62,40 +62,41 @@ static VALUE rb_str_to_interned_str(VALUE str)
 #include "ruby/util.h"
 #endif
 
-// Object names are likely to be repeated, and are frozen.
-// As such we can re-use them if we keep a cache of the ones seen so far in a parse,
-// and save much more expensive lookups into the global fstring table.
-// Set-associative: a name's hash selects a set of JSON_NAME_CACHE_WAYS slots. Each slot keeps the low 32 bits of
-// its name's hash, so most mismatches are rejected without reading the cached String. The slots are left
-// uninitialized at the start of a parse; a bit per slot in `filled` says whether it holds a name.
-#ifndef JSON_NAME_CACHE_SET_BITS
+// Object names are likely to repeat, and are frozen, so the parser keeps the names it
+// meets inside arrays in this cache, which saves much more expensive lookups in Ruby's
+// fstring table.
+// Set-associative: a name's hash selects a set of JSON_NAME_CACHE_WAYS slots. A new name
+// goes in its set's first empty slot. A full set keeps the names it has rather than
+// replace one: when a document cycles through more names than the cache holds, the names
+// that went in first keep being found, where replacing would evict each name before it
+// came round again.
+// The slots are left uninitialized when a parse starts: a bit per slot in `filled` says
+// whether it holds a name.
+// During JSON.parse the cache is on the C stack, where the GC finds its names; a
+// ResumableParser keeps it on the heap, and marks it.
 #define JSON_NAME_CACHE_SET_BITS 6
-#endif
-#define JSON_NAME_CACHE_WAYS 4
 #define JSON_NAME_CACHE_SETS (1 << JSON_NAME_CACHE_SET_BITS)
+#define JSON_NAME_CACHE_WAYS 4
 #define JSON_NAME_CACHE_FULL_SET ((1u << JSON_NAME_CACHE_WAYS) - 1)
 
 typedef struct json_name_cache_set_struct {
-    // For a name of up to 16 bytes, its first and last 8 bytes (fewer for a shorter name), which with its length
-    // identify it. For a longer name, its hash and 0.
-    uint64_t heads[JSON_NAME_CACHE_WAYS];
-    uint64_t tails[JSON_NAME_CACHE_WAYS];
+    // The interned String, or Symbol with symbolize_names, of each name.
     VALUE entries[JSON_NAME_CACHE_WAYS];
-    uint8_t lengths[JSON_NAME_CACHE_WAYS];
 } json_name_cache_set;
 
 typedef struct json_name_cache_struct {
-    uint8_t next_way; // Which slot of a full set the next miss replaces.
-    uint8_t filled[JSON_NAME_CACHE_SETS]; // Bit n set when slot n of the set holds a name.
-    json_name_cache_set sets[JSON_NAME_CACHE_SETS]; // Last, so that cParser_parse can leave it uninitialized.
+    // Bit n is set when slot n of the set holds a name.
+    uint8_t filled[JSON_NAME_CACHE_SETS];
+    json_name_cache_set sets[JSON_NAME_CACHE_SETS];
 } json_name_cache;
 
+// Empties the cache without touching its slots.
 static void json_name_cache_clear(json_name_cache *cache)
 {
-    cache->next_way = 0;
     memset(cache->filled, 0, sizeof(cache->filled));
 }
 
+// Marks the cached names, for a cache that isn't on the C stack.
 static void json_name_cache_mark(json_name_cache *cache)
 {
     for (int set = 0; set < JSON_NAME_CACHE_SETS; set++) {
@@ -107,6 +108,8 @@ static void json_name_cache_mark(json_name_cache *cache)
     }
 }
 
+// Updates the cached names after the GC moves them, for a cache that isn't on the C
+// stack.
 static void json_name_cache_compact(json_name_cache *cache)
 {
     for (int set = 0; set < JSON_NAME_CACHE_SETS; set++) {
@@ -193,18 +196,9 @@ static inline uint64_t json_name_cache_mix(uint64_t hash, uint64_t bytes)
     return (((hash << 5) | (hash >> 59)) ^ bytes) * JSON_NAME_CACHE_MULTIPLIER;
 }
 
-#ifdef __SIZEOF_INT128__
-// Multiplies two words into 128 bits and folds the halves together, so that every bit of the result depends on
-// every bit of both words.
-static inline uint64_t json_name_cache_fold(uint64_t a, uint64_t b)
-{
-    __uint128_t product = (__uint128_t)a * b;
-    return (uint64_t)product ^ (uint64_t)(product >> 64);
-}
-#endif
-
-// Hashes every byte of a name, and its length.
-static inline uint64_t json_name_cache_hash_long(const char *str, size_t length)
+// Hashes every byte of a name, and its length, 8 bytes at a time. Used for names longer
+// than 16 bytes, and for every name when the compiler has no 128-bit integers.
+static inline uint64_t json_name_cache_hash(const char *str, size_t length)
 {
     uint64_t hash = length;
     if (length >= 8) {
@@ -231,14 +225,28 @@ static inline uint64_t json_name_cache_hash_long(const char *str, size_t length)
     return hash;
 }
 
-// What a slot keeps of a name, and the hash that selects its set.
+#ifdef __SIZEOF_INT128__
+// Multiplies two words into 128 bits and folds the halves together, so that the result
+// mixes the bits of both words.
+static inline uint64_t json_name_cache_fold(uint64_t a, uint64_t b)
+{
+    __uint128_t product = (__uint128_t)a * b;
+    return (uint64_t)product ^ (uint64_t)(product >> 64);
+}
+#endif
+
+// What a cache slot keeps of a name, and the hash that selects the name's set.
 typedef struct json_name_cache_key_struct {
     uint64_t head;
     uint64_t tail;
     uint64_t hash;
-    bool exact; // Whether head, tail and the length identify the name, so that a match needs no byte comparison.
+    // Whether head, tail and the length identify the name, so that a match needs no byte
+    // comparison.
+    bool exact;
 } json_name_cache_key;
 
+// Returns a name's key. When the compiler has 128-bit integers, a name of up to 16 bytes
+// fits whole in head and tail, and its hash takes one multiplication.
 static inline json_name_cache_key json_name_cache_key_of(const char *str, size_t length)
 {
     json_name_cache_key key;
@@ -258,20 +266,22 @@ static inline json_name_cache_key json_name_cache_key_of(const char *str, size_t
             key.head = (uint64_t)(unsigned char)str[0] | ((uint64_t)(unsigned char)str[length >> 1] << 8);
             key.tail = (unsigned char)str[length - 1];
         }
-        key.hash = key.head ^ (key.tail << 13) ^ (key.tail >> 7) ^ ((uint64_t)length << 58);
+        // The constants, from wyhash, keep a word of zeros from zeroing the product.
+        key.hash = json_name_cache_fold(key.head ^ 0xA0761D6478BD642FULL, key.tail ^ length ^ 0xE7037ED1A0B428DBULL);
         key.exact = true;
         return key;
     }
 #endif
-    key.hash = json_name_cache_hash_long(str, length);
+    key.hash = json_name_cache_hash(str, length);
     key.head = key.hash;
     key.tail = 0;
     key.exact = false;
     return key;
 }
 
-// Returns the interned String, or Symbol when symbolize is set, for a name: from the cache when the name's set
-// holds it, otherwise built anew and stored in the set, in an empty slot or in place of an earlier name.
+// Returns the interned String, or Symbol when symbolize is set, for a name: from the
+// cache when it holds the name, otherwise built anew and kept in the cache if the name's
+// set has an empty slot.
 ALWAYS_INLINE(static) VALUE json_name_cache_fetch(json_name_cache *cache, const char *str, size_t length, bool symbolize)
 {
     json_name_cache_key key = json_name_cache_key_of(str, length);
@@ -280,25 +290,21 @@ ALWAYS_INLINE(static) VALUE json_name_cache_fetch(json_name_cache *cache, const 
     unsigned int filled = cache->filled[set_index];
 
     for (int way = 0; way < JSON_NAME_CACHE_WAYS; way++) {
-        if ((filled & (1u << way)) && set->heads[way] == key.head && set->tails[way] == key.tail && set->lengths[way] == length) {
+        if (filled & (1u << way)) {
             VALUE entry = set->entries[way];
-            if (key.exact || rstring_cache_cmp(str, length, symbolize ? rb_sym2str(entry) : entry) == 0) {
+            if (rstring_cache_cmp(str, length, symbolize ? rb_sym2str(entry) : entry) == 0) {
                 return entry;
             }
         }
     }
 
     VALUE entry = symbolize ? build_symbol(str, length) : build_interned_string(str, length);
-    if (filled == JSON_NAME_CACHE_FULL_SET) {
-        return entry; // A full set keeps its names.
+    if (filled != JSON_NAME_CACHE_FULL_SET) {
+        int way = 0;
+        while (filled & (1u << way)) way++;
+        cache->filled[set_index] = (uint8_t)(filled | (1u << way));
+        set->entries[way] = entry;
     }
-    int way = 0;
-    while (filled & (1u << way)) way++;
-    cache->filled[set_index] = (uint8_t)(filled | (1u << way));
-    set->heads[way] = key.head;
-    set->tails[way] = key.tail;
-    set->lengths[way] = (uint8_t)length;
-    set->entries[way] = entry;
     return entry;
 }
 
@@ -502,7 +508,8 @@ typedef struct json_frame_struct {
 } json_frame;
 
 typedef struct json_frame_stack_struct {
-    enum rvalue_stack_type type; // shared with rvalue_stack: is ptr stack- or heap-allocated
+    // shared with rvalue_stack: is ptr stack- or heap-allocated
+    enum rvalue_stack_type type;
     size_t capa;
     size_t head;
     json_frame *ptr;
@@ -536,7 +543,7 @@ typedef struct JSON_ParserStateStruct {
     VALUE parser;
     const char *resume_token;
     const char *resume_scan;
-    json_name_cache name_cache; // Last: see json_name_cache.
+    json_name_cache *name_cache;
 } JSON_ParserState;
 
 static json_frame_stack *json_frame_stack_spill(json_frame_stack *old_stack, VALUE *handle, json_frame_stack **stack_ref);
@@ -1066,12 +1073,8 @@ static inline VALUE json_string_fastpath(JSON_ParserState *state, JSON_ParserCon
     bool symbolize = is_name && config->symbolize_names;
     size_t bufferSize = stringEnd - string;
 
-#ifdef JSON_NAME_CACHE_OUTSIDE_ARRAYS
-    if (is_name && RB_LIKELY(json_string_cacheable_p(string, bufferSize))) {
-#else
     if (is_name && state->in_array && RB_LIKELY(json_string_cacheable_p(string, bufferSize))) {
-#endif
-        return json_name_cache_fetch(&state->name_cache, string, bufferSize, symbolize);
+        return json_name_cache_fetch(state->name_cache, string, bufferSize, symbolize);
     }
 
     return build_string(string, stringEnd, intern, symbolize);
@@ -2376,16 +2379,19 @@ static VALUE cParser_parse(JSON_ParserConfig *config, VALUE src)
 
     VALUE value_stack_handle = 0;
     VALUE frame_stack_handle = 0;
-    // Zeroes everything up to the name cache's slots, which are left uninitialized.
-    JSON_ParserState _state;
-    memset(&_state, 0, offsetof(JSON_ParserState, name_cache.sets));
-    _state.start = start;
-    _state.cursor = start;
-    _state.end = start + len;
-    _state.value_stack = &value_stack;
-    _state.value_stack_handle = &value_stack_handle;
-    _state.frames = &frames;
-    _state.frame_stack_handle = &frame_stack_handle;
+    // With `filled` zeroed, the cache treats its uninitialized slots as empty.
+    json_name_cache name_cache;
+    json_name_cache_clear(&name_cache);
+    JSON_ParserState _state = {
+        .start = start,
+        .cursor = start,
+        .end = start + len,
+        .value_stack = &value_stack,
+        .value_stack_handle = &value_stack_handle,
+        .frames = &frames,
+        .frame_stack_handle = &frame_stack_handle,
+        .name_cache = &name_cache,
+    };
     JSON_ParserState *state = &_state;
 
     bool complete = json_parse_any(state, config, false);
@@ -2505,7 +2511,7 @@ static void JSON_ResumableParser_mark(void *ptr)
     JSON_ResumableParser *parser = (JSON_ResumableParser *)ptr;
     JSON_ParserConfig_mark(&parser->config);
     rvalue_stack_mark(&parser->value_stack);
-    json_name_cache_mark(&parser->state.name_cache);
+    if (parser->state.name_cache) json_name_cache_mark(parser->state.name_cache);
     rb_gc_mark(parser->buffer); // pin the buffer
     rb_gc_mark_movable(parser->state.parser);
 }
@@ -2515,6 +2521,7 @@ static void JSON_ResumableParser_free(void *ptr)
     JSON_ResumableParser *parser = (JSON_ResumableParser *)ptr;
     rvalue_stack_free_buffer(&parser->value_stack);
     json_frame_stack_free_buffer(&parser->frames);
+    if (parser->state.name_cache) ruby_xfree(parser->state.name_cache);
 #ifndef HAVE_RUBY_TYPED_EMBEDDABLE
     JSON_SIZED_FREE(parser);
 #endif
@@ -2526,6 +2533,7 @@ static size_t JSON_ResumableParser_memsize(const void *ptr)
     size_t memsize = JSON_ParserConfig_memsize(&parser->config);
     memsize += rvalue_stack_memsize(&parser->value_stack);
     memsize += json_frame_stack_memsize(&parser->frames);
+    if (parser->state.name_cache) memsize += sizeof(json_name_cache);
 #ifndef HAVE_RUBY_TYPED_EMBEDDABLE
     memsize += (
         sizeof(JSON_ResumableParser)
@@ -2543,7 +2551,7 @@ static void JSON_ResumableParser_compact(void *ptr)
     JSON_ResumableParser *parser = (JSON_ResumableParser *)ptr;
     JSON_ParserConfig_compact(&parser->config);
     rvalue_stack_compact(&parser->value_stack);
-    json_name_cache_compact(&parser->state.name_cache);
+    if (parser->state.name_cache) json_name_cache_compact(parser->state.name_cache);
     parser->buffer = rb_gc_location(parser->buffer);
     parser->state.parser = rb_gc_location(parser->state.parser);
 }
@@ -2568,6 +2576,7 @@ static VALUE cResumableParser_allocate(VALUE klass)
     VALUE obj = TypedData_Make_Struct(klass, JSON_ResumableParser, &JSON_ResumableParser_type, parser);
     parser->state.in_array++;
     parser->state.parser = obj;
+    parser->state.name_cache = ZALLOC(json_name_cache);
     return obj;
 }
 
@@ -2915,7 +2924,7 @@ static VALUE cResumableParser_clear(VALUE self)
     parser->resume_scan = 0;
     parser->frames.head = 0;
     parser->value_stack.head = 0;
-    json_name_cache_clear(&parser->state.name_cache);
+    json_name_cache_clear(parser->state.name_cache);
     parser->state.current_nesting = 0;
     parser->state.in_array = 1;
     parser->state.start = parser->state.cursor = parser->state.end = NULL;
