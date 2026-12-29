@@ -13,7 +13,7 @@ events = rows.first[2].keys
 puts "| case | build | #{events.join(" | ")} |"
 puts "|---|---|#{"---:|" * events.size}"
 rows.each do |kase, build, c|
-  puts "| #{kase} | #{build} | #{events.map { |e| format("%.0f", c[e]) }.join(" | ")} |"
+  puts "| #{kase} | #{build} | #{events.map { |e| format("%.3f", c[e]) }.join(" | ")} |"
 end
 puts
-puts "task-clock is in nanoseconds per parse of 100 objects."
+puts "task-clock is in microseconds per parse of 100 objects."
