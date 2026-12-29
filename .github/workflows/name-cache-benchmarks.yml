@@ -34,6 +34,7 @@ jobs:
           ln -s "$GITHUB_WORKSPACE" "$RUNNER_TEMP/head"
           builds="base head"
           for variant in .github/name-cache-variants/*.c; do
+            [ -e "$variant" ] || continue
             name=$(basename "$variant" .c)
             git worktree add "$RUNNER_TEMP/$name" HEAD
             cp "$variant" "$RUNNER_TEMP/$name/ext/json/ext/parser/parser.c"
