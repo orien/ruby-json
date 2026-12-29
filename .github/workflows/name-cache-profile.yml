@@ -1,0 +1,97 @@
+name: name-cache profile
+
+on:
+  push:
+    branches: [name-cache-profile]
+
+env:
+  BASE_SHA: b54f36b578574aa84437b95d7ecc6d06c8ab55c6
+  ITERATIONS: "200000"
+
+jobs:
+  profile:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - name: Install perf
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -q linux-tools-common linux-tools-azure linux-tools-generic
+          perf=$(ls /usr/lib/linux-tools/*/perf | head -1)
+          echo "PERF=$perf" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          "$perf" --version
+      - name: Build master and the branch
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
+          ln -s "$GITHUB_WORKSPACE" "$RUNNER_TEMP/head"
+          for build in base head; do
+            tree="$RUNNER_TEMP/$build"
+            for ext in parser generator; do
+              mkdir -p "$tree/build/$ext"
+              (cd "$tree/build/$ext" && ruby "$tree/ext/json/ext/$ext/extconf.rb" > extconf.log && make > make.log)
+              cp "$tree/build/$ext/$ext.so" "$tree/lib/json/ext/"
+            done
+          done
+      - name: Describe the machine
+        run: |
+          ruby -v
+          lscpu | grep -E "Model name|^CPU\(s\)|Architecture"
+          cc --version | head -1
+          uname -r
+      - name: Count and profile
+        run: |
+          out="$RUNNER_TEMP/profile"
+          mkdir -p "$out"
+          for kase in 3names 5names 3names-sym 5names-sym 5new-sym; do
+            for build in base head; do
+              tree="$RUNNER_TEMP/$build"
+              taskset -c 1 ruby .github/name-cache-profile/loop.rb "$tree" "$kase" 20000
+              "$PERF" stat -x, -o "$out/$kase.$build.stat" \
+                -e cycles:u,instructions:u,branches:u,branch-misses:u,L1-dcache-loads:u,L1-dcache-load-misses:u \
+                -- taskset -c 1 ruby .github/name-cache-profile/loop.rb "$tree" "$kase" "$ITERATIONS"
+              "$PERF" record -q -F 9999 -o "$out/$kase.$build.data" \
+                -- taskset -c 1 ruby .github/name-cache-profile/loop.rb "$tree" "$kase" "$ITERATIONS"
+              "$PERF" report -q -i "$out/$kase.$build.data" --stdio --no-children --sort dso,symbol --percent-limit 0.5 \
+                > "$out/$kase.$build.report.txt"
+            done
+          done
+      - name: Summarise
+        run: |
+          out="$RUNNER_TEMP/profile"
+          {
+            echo "## perf stat"
+            ruby .github/name-cache-profile/stat.rb "$out" "$ITERATIONS"
+            for kase in 3names 5names 3names-sym 5names-sym 5new-sym; do
+              for build in base head; do
+                echo
+                echo "### $kase, $build"
+                echo '```'
+                head -40 "$out/$kase.$build.report.txt"
+                echo '```'
+              done
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Annotate the hottest parser functions
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/profile"
+          for kase in 3names 5names-sym; do
+            for build in base head; do
+              for sym in $(grep -F parser.so "$out/$kase.$build.report.txt" | head -3 | awk '{print $NF}'); do
+                "$PERF" annotate -q -i "$out/$kase.$build.data" --stdio "$sym" > "$out/$kase.$build.annotate.$sym.txt" 2>&1 || true
+              done
+            done
+          done
+          rm -f "$out"/*.data
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: profile
+          path: ${{ runner.temp }}/profile
