@@ -3,7 +3,8 @@
 tree, name, iterations = ARGV
 $LOAD_PATH.unshift File.join(tree, "lib")
 require "json"
-abort "loaded the wrong json" unless $LOADED_FEATURES.grep(/parser\.so/).first.start_with?(tree)
+loaded = $LOADED_FEATURES.grep(%r{/json/ext/parser\.(so|bundle)\z})
+abort "loaded the wrong json: #{loaded.inspect}" unless loaded.size == 1 && File.realpath(loaded.first).start_with?(File.realpath(tree) + "/")
 
 names = {
   "3names" => %w[result_type notifications coordinates],
