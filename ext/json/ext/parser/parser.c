@@ -76,8 +76,12 @@ static VALUE rb_str_to_interned_str(VALUE str)
 #define JSON_NAME_CACHE_FULL_SET ((1u << JSON_NAME_CACHE_WAYS) - 1)
 
 typedef struct json_name_cache_set_struct {
-    uint32_t hashes[JSON_NAME_CACHE_WAYS];
+    // For a name of up to 16 bytes, its first and last 8 bytes (fewer for a shorter name), which with its length
+    // identify it. For a longer name, its hash and 0.
+    uint64_t heads[JSON_NAME_CACHE_WAYS];
+    uint64_t tails[JSON_NAME_CACHE_WAYS];
     VALUE entries[JSON_NAME_CACHE_WAYS];
+    uint8_t lengths[JSON_NAME_CACHE_WAYS];
 } json_name_cache_set;
 
 typedef struct json_name_cache_struct {
@@ -227,48 +231,58 @@ static inline uint64_t json_name_cache_hash_long(const char *str, size_t length)
     return hash;
 }
 
-// Hashes every byte of a name, and its length. Names of up to 16 bytes take one multiplication.
-static inline uint64_t json_name_cache_hash(const char *str, size_t length)
+// What a slot keeps of a name, and the hash that selects its set.
+typedef struct json_name_cache_key_struct {
+    uint64_t head;
+    uint64_t tail;
+    uint64_t hash;
+    bool exact; // Whether head, tail and the length identify the name, so that a match needs no byte comparison.
+} json_name_cache_key;
+
+static inline json_name_cache_key json_name_cache_key_of(const char *str, size_t length)
 {
+    json_name_cache_key key;
 #ifdef __SIZEOF_INT128__
-    uint64_t a, b;
-    if (length >= 8) {
-        if (length > 16) {
-            return json_name_cache_hash_long(str, length);
+    if (length <= 16) {
+        if (length >= 8) {
+            memcpy(&key.head, str, 8);
+            memcpy(&key.tail, str + length - 8, 8);
+        } else if (length >= 4) {
+            uint32_t head, tail;
+            memcpy(&head, str, 4);
+            memcpy(&tail, str + length - 4, 4);
+            key.head = head;
+            key.tail = tail;
+        } else {
+            // At least 1 byte: json_string_cacheable_p requires a leading letter.
+            key.head = (uint64_t)(unsigned char)str[0] | ((uint64_t)(unsigned char)str[length >> 1] << 8);
+            key.tail = (unsigned char)str[length - 1];
         }
-        memcpy(&a, str, 8);
-        memcpy(&b, str + length - 8, 8);
-    } else if (length >= 4) {
-        uint32_t head, tail;
-        memcpy(&head, str, 4);
-        memcpy(&tail, str + length - 4, 4);
-        a = head;
-        b = tail;
-    } else {
-        // At least 1 byte: json_string_cacheable_p requires a leading letter.
-        a = (uint64_t)(unsigned char)str[0] | ((uint64_t)(unsigned char)str[length >> 1] << 8);
-        b = (unsigned char)str[length - 1];
+        key.hash = json_name_cache_fold(key.head ^ 0xA0761D6478BD642FULL, key.tail ^ length ^ 0xE7037ED1A0B428DBULL);
+        key.exact = true;
+        return key;
     }
-    return json_name_cache_fold(a ^ 0xA0761D6478BD642FULL, b ^ length ^ 0xE7037ED1A0B428DBULL);
-#else
-    return json_name_cache_hash_long(str, length);
 #endif
+    key.hash = json_name_cache_hash_long(str, length);
+    key.head = key.hash;
+    key.tail = 0;
+    key.exact = false;
+    return key;
 }
 
 // Returns the interned String, or Symbol when symbolize is set, for a name: from the cache when the name's set
 // holds it, otherwise built anew and stored in the set, in an empty slot or in place of an earlier name.
 ALWAYS_INLINE(static) VALUE json_name_cache_fetch(json_name_cache *cache, const char *str, size_t length, bool symbolize)
 {
-    uint64_t hash = json_name_cache_hash(str, length);
-    uint32_t set_index = (uint32_t)(hash >> (64 - JSON_NAME_CACHE_SET_BITS));
-    uint32_t tag = (uint32_t)hash;
+    json_name_cache_key key = json_name_cache_key_of(str, length);
+    uint32_t set_index = (uint32_t)(key.hash >> (64 - JSON_NAME_CACHE_SET_BITS));
     json_name_cache_set *set = &cache->sets[set_index];
     unsigned int filled = cache->filled[set_index];
 
     for (int way = 0; way < JSON_NAME_CACHE_WAYS; way++) {
-        if ((filled & (1u << way)) && set->hashes[way] == tag) {
+        if ((filled & (1u << way)) && set->heads[way] == key.head && set->tails[way] == key.tail && set->lengths[way] == length) {
             VALUE entry = set->entries[way];
-            if (rstring_cache_cmp(str, length, symbolize ? rb_sym2str(entry) : entry) == 0) {
+            if (key.exact || rstring_cache_cmp(str, length, symbolize ? rb_sym2str(entry) : entry) == 0) {
                 return entry;
             }
         }
@@ -281,7 +295,9 @@ ALWAYS_INLINE(static) VALUE json_name_cache_fetch(json_name_cache *cache, const 
     int way = 0;
     while (filled & (1u << way)) way++;
     cache->filled[set_index] = (uint8_t)(filled | (1u << way));
-    set->hashes[way] = tag;
+    set->heads[way] = key.head;
+    set->tails[way] = key.tail;
+    set->lengths[way] = (uint8_t)length;
     set->entries[way] = entry;
     return entry;
 }
