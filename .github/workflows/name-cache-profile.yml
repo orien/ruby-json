@@ -21,6 +21,7 @@ jobs:
           ruby-version: "4.0"
       - name: Install perf
         run: |
+          echo "RUBY=$(command -v ruby)" >> "$GITHUB_ENV"
           sudo apt-get update -q
           sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -q linux-tools-common linux-tools-azure linux-tools-generic
           perf=$(dpkg -L linux-perf linux-tools-common 2>/dev/null | grep -E '/perf$' | while read -r f; do [ -x "$f" ] && [ ! -d "$f" ] && echo "$f"; done | head -1)
@@ -37,13 +38,14 @@ jobs:
             tree="$RUNNER_TEMP/$build"
             for ext in parser generator; do
               mkdir -p "$tree/build/$ext"
-              (cd "$tree/build/$ext" && ruby "$tree/ext/json/ext/$ext/extconf.rb" > extconf.log && make > make.log)
+              (cd "$tree/build/$ext" && "$RUBY" "$tree/ext/json/ext/$ext/extconf.rb" > extconf.log && make > make.log)
               cp "$tree/build/$ext/$ext.so" "$tree/lib/json/ext/"
             done
           done
       - name: Describe the machine
         run: |
-          ruby -v
+          "$RUBY" -v
+          which -a ruby
           lscpu | grep -E "Model name|^CPU\(s\)|Architecture"
           cc --version | head -1
           uname -r
@@ -54,12 +56,12 @@ jobs:
           for kase in 3names 5names 3names-sym 5names-sym 5new-sym; do
             for build in base head; do
               tree="$RUNNER_TEMP/$build"
-              taskset -c 1 ruby .github/name-cache-profile/loop.rb "$tree" "$kase" 20000
+              taskset -c 1 "$RUBY" .github/name-cache-profile/loop.rb "$tree" "$kase" 20000
               "$PERF" stat -x, -o "$out/$kase.$build.stat" \
                 -e task-clock \
-                -- taskset -c 1 ruby .github/name-cache-profile/loop.rb "$tree" "$kase" "$ITERATIONS"
+                -- taskset -c 1 "$RUBY" .github/name-cache-profile/loop.rb "$tree" "$kase" "$ITERATIONS"
               "$PERF" record -q -e cpu-clock -F 9999 -o "$out/$kase.$build.data" \
-                -- taskset -c 1 ruby .github/name-cache-profile/loop.rb "$tree" "$kase" "$ITERATIONS"
+                -- taskset -c 1 "$RUBY" .github/name-cache-profile/loop.rb "$tree" "$kase" "$ITERATIONS"
               "$PERF" report -q -i "$out/$kase.$build.data" --stdio --no-children --sort dso,symbol --percent-limit 0.5 \
                 > "$out/$kase.$build.report.txt"
             done
@@ -69,7 +71,7 @@ jobs:
           out="$RUNNER_TEMP/profile"
           {
             echo "## perf stat"
-            ruby .github/name-cache-profile/stat.rb "$out" "$ITERATIONS"
+            "$RUBY" .github/name-cache-profile/stat.rb "$out" "$ITERATIONS"
             for kase in 3names 5names 3names-sym 5names-sym 5new-sym; do
               for build in base head; do
                 echo
